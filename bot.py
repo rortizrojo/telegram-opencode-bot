@@ -1,4 +1,7 @@
 import asyncio
+import base64
+import hashlib
+import io
 import json
 import logging
 import os
@@ -9,7 +12,7 @@ from datetime import datetime
 from logging.handlers import RotatingFileHandler
 import httpx
 from dotenv import load_dotenv
-from telegram import Update, InlineKeyboardMarkup, InlineKeyboardButton
+from telegram import InputFile, Update, InlineKeyboardMarkup, InlineKeyboardButton
 from telegram.ext import (
     Application,
     CommandHandler,
@@ -190,10 +193,10 @@ def _read_v2_sessions() -> dict[str, dict]:
     try:
         con = sqlite3.connect(uri, uri=True, timeout=5)
         try:
-            for sid, title, upd in con.execute(
-                "select id, title, time_updated from session_v2"
+            for sid, title, upd, agent in con.execute(
+                "select id, title, time_updated, agent from session_v2"
             ):
-                out[sid] = {"title": title or "", "updated": int(upd or 0)}
+                out[sid] = {"title": title or "", "updated": int(upd or 0), "agent": agent or ""}
         finally:
             con.close()
     except Exception as e:
@@ -226,6 +229,7 @@ async def fetch_sessions() -> list[dict]:
             "title": meta["title"] or sid,
             "time": {"updated": meta["updated"]},
             "tokens": {},
+            "agent": meta.get("agent") or "",
             "_desktop_only": True,
         })
     sessions.sort(key=lambda s: int((s.get("time") or {}).get("updated") or 0), reverse=True)
@@ -245,6 +249,56 @@ async def get_session_model(session_id: str) -> dict:
     except Exception as e:
         logging.warning("get_session_model error: %s", str(e))
     return {}
+
+
+async def get_session_agent(session_id: str) -> str:
+    try:
+        async with httpx.AsyncClient(timeout=10.0) as client:
+            r = await client.get(f"{OPENCODE_URL}/session/{session_id}", auth=get_auth())
+            data = r.json()
+        return (data.get("agent") or "").strip()
+    except Exception as e:
+        logging.warning("get_session_agent error: %s", str(e))
+    return ""
+
+
+async def fetch_agents() -> list[dict]:
+    try:
+        async with httpx.AsyncClient(timeout=15.0) as client:
+            r = await client.get(f"{OPENCODE_URL}/agent", auth=get_auth())
+            if r.status_code != 200:
+                return []
+            data = r.json()
+        items = data if isinstance(data, list) else (data.get("all") or data.get("data") or [])
+        out: list[dict] = []
+        for a in items:
+            if not isinstance(a, dict) or not a.get("id") or a.get("hidden"):
+                continue
+            out.append({
+                "id": a["id"],
+                "name": a.get("name") or a["id"],
+                "mode": a.get("mode") or "",
+                "description": a.get("description") or "",
+            })
+        out.sort(key=lambda a: (0 if a["mode"] == "primary" else 1, a["id"]))
+        return out
+    except Exception as e:
+        logging.warning("fetch_agents error: %s", str(e))
+        return []
+
+
+async def set_session_agent(session_id: str, agent_id: str) -> bool:
+    try:
+        async with httpx.AsyncClient(timeout=15.0) as client:
+            r = await client.post(
+                f"{OPENCODE_URL}/session/{session_id}/agent",
+                json={"agent": agent_id},
+                auth=get_auth(),
+            )
+        return r.status_code in (200, 201, 204)
+    except Exception as e:
+        logging.warning("set_session_agent error: %s", str(e))
+    return False
 
 
 async def fetch_provider_models(provider_ids: list[str] | None = None) -> list[dict]:
@@ -281,6 +335,9 @@ def format_session_list(sessions: list[dict], include_archived: bool = False) ->
     lines = [f"{label}:\n"]
     for i, s in enumerate(visible, 1):
         title = s.get("title", s.get("id", "?"))
+        ag = (s.get("agent") or "").strip()
+        if ag:
+            title += f"  [{ag}]"
         if s.get("_desktop_only"):
             title += "  [solo escritorio]"
         tokens = s.get("tokens") or {}
@@ -399,17 +456,19 @@ async def cmd_model(update: Update, context: ContextTypes.DEFAULT_TYPE):
         current_disp = f"{current.get('providerID')}/{current.get('modelID')}"
     else:
         current_disp = "por defecto (el de la sesión)"
+    agente = await get_session_agent(session_id) if session_id else ""
+    agente_disp = agente or "por defecto (build)"
 
     models = await fetch_provider_models(["opencode", "opencode-go"])
     if not models:
         await update.message.reply_text(
-            f"Modelo actual: {current_disp}\nNo pude obtener la lista de modelos disponibles."
+            f"Agente actual: {agente_disp}\nModelo actual: {current_disp}\nNo pude obtener la lista de modelos disponibles."
         )
         return
 
     _model_choice_cache[chat_id] = models
 
-    lines = [f"Modelo actual: {current_disp}\n", "Modelos disponibles:"]
+    lines = [f"Agente actual: {agente_disp}", f"Modelo actual: {current_disp}\n", "Modelos disponibles:"]
     for idx, m in enumerate(models, 1):
         tag = ""
         if current and m["providerID"] == current.get("providerID") and m["modelID"] == current.get("modelID"):
@@ -433,6 +492,52 @@ async def _handle_model_callback(update: Update, context: ContextTypes.DEFAULT_T
         _model_choice_cache.pop(chat_id, None)
         await query.edit_message_text("Cancelado.")
         return
+
+
+async def cmd_agente(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    chat_id = update.effective_chat.id
+    await update.message.chat.send_action("typing")
+    session_id = user_sessions.get(chat_id)
+    current = await get_session_agent(session_id) if session_id else ""
+    actual = current or "por defecto (build)"
+    agents = await fetch_agents()
+    if not agents:
+        await update.message.reply_text(
+            f"Agente actual: {actual}\nNo pude obtener la lista de agentes."
+        )
+        return
+    lines = [f"Agente actual: {actual}\n", "Agentes disponibles:"]
+    buttons = []
+    for a in agents:
+        tag = "  ✅" if current and a["id"] == current else ""
+        modo = " (subagente)" if a["mode"] == "subagent" else ""
+        lines.append(f"- {a['id']}{modo}{tag}")
+        buttons.append(InlineKeyboardButton(
+            a["name"] + (" ✅" if current and a["id"] == current else ""),
+            callback_data="ag_set:" + a["id"],
+        ))
+    lines.append("\nPulsa uno para cambiarlo en esta sesion.")
+    rows = [buttons[i:i + 2] for i in range(0, len(buttons), 2)]
+    await update.message.reply_text(
+        "\n".join(lines),
+        reply_markup=InlineKeyboardMarkup(rows),
+    )
+
+
+async def _handle_agent_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    query = update.callback_query
+    await query.answer()
+    chat_id = query.message.chat_id
+    agent_id = query.data.split(":", 1)[1] if ":" in query.data else ""
+    session_id = user_sessions.get(chat_id)
+    if not session_id:
+        await query.edit_message_text("No hay sesion activa en este chat.")
+        return
+    ok = await set_session_agent(session_id, agent_id)
+    if ok:
+        await query.edit_message_text(f"Agente cambiado a: {agent_id}")
+    else:
+        await query.edit_message_text(f"No pude cambiar el agente a: {agent_id}")
 
 
 async def _create_new_session(client: httpx.AsyncClient, chat_id: int) -> str:
@@ -911,9 +1016,62 @@ def _tool_kb_expand():
     return InlineKeyboardMarkup([[InlineKeyboardButton("Ocultar detalle", callback_data="tool_toggle")]])
 
 
+_sent_images: set[str] = set()
+
+
+def _tool_images(state: dict) -> list[tuple[bytes, str]]:
+    """Capturas que devuelve una tool (state['images'], data URIs base64)."""
+    out: list[tuple[bytes, str]] = []
+    for img in state.get("images") or []:
+        if not isinstance(img, dict):
+            continue
+        uri = img.get("uri") or ""
+        mime = (img.get("mime") or "").lower()
+        if not uri.startswith("data:"):
+            continue
+        if not mime:
+            mime = uri[5:].split(";", 1)[0].lower()
+        if not mime.startswith("image/"):
+            continue
+        try:
+            raw = base64.b64decode(uri.split(",", 1)[1])
+        except Exception:
+            continue
+        if raw:
+            out.append((raw, mime))
+    return out
+
+
+async def _send_tool_images(bot, chat_id: int, state: dict):
+    for raw, mime in _tool_images(state):
+        h = hashlib.sha1(raw).hexdigest()
+        if h in _sent_images:
+            continue
+        _sent_images.add(h)
+        ext = ".png" if "png" in mime else ".jpg"
+        try:
+            await bot.send_photo(
+                chat_id=chat_id,
+                photo=InputFile(io.BytesIO(raw), filename="captura" + ext),
+                caption="📸 Captura",
+            )
+        except Exception as e:
+            logging.warning("[%d] envio de captura como foto fallo: %s", chat_id, str(e)[:200])
+            try:
+                await bot.send_document(
+                    chat_id=chat_id,
+                    document=InputFile(io.BytesIO(raw), filename="captura" + ext),
+                    caption="📸 Captura",
+                )
+            except Exception as e2:
+                logging.error("[%d] envio de captura fallo: %s", chat_id, str(e2)[:200])
+
+
 async def _send_collapsed_tool(bot, chat_id: int, tool_name: str, state: dict):
     inp = state.get("input", {})
     short = _format_tool_short(tool_name, inp)
+    if _tool_images(state):
+        short = short + " (con captura)"
     full = _format_tool_html(tool_name, state)
     collapsed = "<b>&#128736; " + _escape_html(short) + "</b>\n<code>(toca para ver el detalle)</code>"
     try:
@@ -936,6 +1094,8 @@ async def _send_tools_collapsed(bot, chat_id: int, msg: dict, skip_count: int):
             continue
         if idx >= skip_count:
             await _send_collapsed_tool(bot, chat_id, p.get("tool", "?"), state)
+            if _tool_images(state):
+                await _send_tool_images(bot, chat_id, state)
         idx += 1
     return idx
 
@@ -2134,10 +2294,13 @@ app.add_handler(CommandHandler("archivar", cmd_archivar))
 app.add_handler(CommandHandler("desarchivar", cmd_desarchivar))
 app.add_handler(CommandHandler("model", cmd_model))
 app.add_handler(CommandHandler("models", cmd_model))
+app.add_handler(CommandHandler("agente", cmd_agente))
+app.add_handler(CommandHandler("agent", cmd_agente))
 app.add_handler(MessageHandler((filters.TEXT & ~filters.COMMAND) | filters.Document.ALL | filters.PHOTO, recibir_mensaje))
 app.add_handler(CallbackQueryHandler(_handle_permission_callback, pattern="^perm_"))
 app.add_handler(CallbackQueryHandler(_handle_question_callback, pattern="^q_"))
 app.add_handler(CallbackQueryHandler(_handle_model_callback, pattern="^sm_"))
+app.add_handler(CallbackQueryHandler(_handle_agent_callback, pattern="^ag_set:"))
 app.add_handler(CallbackQueryHandler(_handle_tool_toggle_callback, pattern="^tool_toggle$"))
 
 job_queue = app.job_queue

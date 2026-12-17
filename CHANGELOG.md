@@ -1,5 +1,14 @@
 # Changelog
 
+## 1.2.0
+
+- **Capturas de pantalla**: el bot reenvía como foto las imágenes que devuelve OpenCode dentro
+  de una herramienta (p. ej. `execute` → `rust-qa.capture_screen`). El shim ya no descarta el
+  contenido `file` de las tools.
+- **Agentes**: nuevo comando `/agente` (alias `/agent`) para ver y cambiar el agente de la
+  sesión (`build`, `plan`, …). `/sesiones` y `/model` muestran el agente de cada sesión.
+- El shim expone `GET /agent`, `GET /session/{id}/agent` y `POST /session/{id}/agent`.
+
 ## 1.1.0
 
 - **Modo v1**: el bot puede hablar directamente con un motor v1 (`opencode serve --port 4096`),

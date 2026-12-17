@@ -159,21 +159,35 @@ def _tool_state(item: dict) -> dict:
         inp = dict(inp)
         inp["filePath"] = inp["path"]
     out = ""
+    images = []
     content = st.get("content")
     if isinstance(content, list):
-        out = "".join(
-            c.get("text", "") for c in content if isinstance(c, dict) and c.get("type") == "text"
-        )
+        for c in content:
+            if not isinstance(c, dict):
+                continue
+            if c.get("type") == "text":
+                out += c.get("text", "")
+            elif c.get("type") == "file":
+                # capturas de pantalla que devuelve p.ej. la tool execute (code mode)
+                uri = c.get("uri") or ""
+                mime = (c.get("mime") or "").lower()
+                if not mime and uri.startswith("data:"):
+                    mime = uri[5:].split(";", 1)[0].lower()
+                if uri.startswith("data:") and mime.startswith("image/"):
+                    images.append({"mime": mime, "uri": uri})
     if not out and isinstance(st.get("output"), str):
         out = st["output"]
     status = st.get("status") or "running"
-    return {
+    res = {
         "status": status,
         "input": inp,
         "output": out,
         "metadata": st.get("metadata") or {},
         "title": st.get("title") or "",
     }
+    if images:
+        res["images"] = images
+    return res
 
 
 def _map_error(err) -> dict | None:
@@ -625,6 +639,50 @@ async def h_permission_reply(request: web.Request):
     return web.json_response({"error": "no pude responder permiso", "v2": data}, status=502)
 
 
+async def h_agents(request: web.Request):
+    st, data = await v2("GET", "/api/agent", timeout=15)
+    if st != 200:
+        return web.json_response([])
+    items = []
+    if isinstance(data, list):
+        items = data
+    elif isinstance(data, dict):
+        items = data.get("data") or []
+    out = []
+    for a in items:
+        if not isinstance(a, dict) or not a.get("id"):
+            continue
+        out.append({
+            "id": a.get("id"),
+            "name": a.get("name") or a.get("id"),
+            "mode": a.get("mode") or "",
+            "hidden": bool(a.get("hidden")),
+            "description": a.get("description") or "",
+        })
+    return web.json_response(out)
+
+
+async def h_session_agent(request: web.Request):
+    sid = request.match_info["sid"]
+    if request.method == "GET":
+        st, data = await v2("GET", f"/api/session/{sid}", timeout=20)
+        if st != 200 or not isinstance(data, dict):
+            return web.json_response({"error": "no pude leer la sesion", "v2": data}, status=502)
+        d = data.get("data") or {}
+        return web.json_response({"agent": d.get("agent") or ""})
+    try:
+        body = await request.json()
+    except Exception:
+        body = {}
+    agent = str(body.get("agent") or body.get("id") or "").strip()
+    if not agent:
+        return web.json_response({"error": "falta agent"}, status=400)
+    st, data = await v2("POST", f"/api/session/{sid}/agent", {"agent": agent}, timeout=20)
+    if st in (200, 201, 204):
+        return web.json_response({"ok": True, "agent": agent})
+    return web.json_response({"error": "no pude cambiar el agente", "v2": data}, status=502)
+
+
 async def h_health(request: web.Request):
     ok = await _engine_ok()
     return web.json_response({"shim": "ok", "engine": "ok" if ok else "down", "engine_url": V2_URL})
@@ -661,6 +719,10 @@ def build_app() -> web.Application:
     app.router.add_post("/session/{sid}/abort", h_abort)
 
     app.router.add_get("/provider", h_provider)
+
+    app.router.add_get("/agent", h_agents)
+    app.router.add_get("/session/{sid}/agent", h_session_agent)
+    app.router.add_post("/session/{sid}/agent", h_session_agent)
 
     app.router.add_get("/question", h_question_all)
     app.router.add_get("/api/session/{sid}/question", h_question_session)

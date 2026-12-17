@@ -87,12 +87,17 @@ Pulsar **Parar** no apaga el motor de WSL, solo el bot.
 | `/sesiones` | Lista las sesiones (las mismas que ves en la app) |
 | `/nueva` | Crea una sesión nueva |
 | `/model` | Elige el modelo (por chat) |
+| `/agente` | Muestra y cambia el agente de la sesión (`build`, `plan`…) |
 | `/parar` | Interrumpe lo que esté haciendo |
 
 - Las **preguntas** del agente llegan como botones: respondes con un toque.
 - Los **permisos** (ejecutar comandos, editar ficheros) también se aprueban desde Telegram.
 - Las herramientas que usa (shell, edición de ficheros) se agrupan en una burbuja
   **"Ver detalle"** para no llenar el chat.
+- Las **capturas de pantalla** que devuelve OpenCode (p. ej. `rust-qa` → `capture_screen`)
+  se envían como **foto** al chat.
+- Cada sesión tiene su **agente** (`build`, `plan`, …): `/agente` lo muestra y permite cambiarlo,
+  y `/sesiones` lo indica junto al título.
 
 ---
 
