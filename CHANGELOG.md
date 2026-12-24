@@ -1,5 +1,12 @@
 # Changelog
 
+## 1.3.0
+
+- **Documentación completa** en `docs/`: instalación paso a paso, uso, configuración, solución
+  de problemas y arquitectura. README renovado como portada.
+- **Comando `/parar`**: interrumpe el turno en curso en ese chat y cancela la tarea del bot.
+- El README documenta el comando `/parar` que antes solo existía en la lista de comandos.
+
 ## 1.2.0
 
 - **Capturas de pantalla**: el bot reenvía como foto las imágenes que devuelve OpenCode dentro

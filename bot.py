@@ -540,6 +540,35 @@ async def _handle_agent_callback(update: Update, context: ContextTypes.DEFAULT_T
         await query.edit_message_text(f"No pude cambiar el agente a: {agent_id}")
 
 
+async def cmd_parar(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    chat_id = update.effective_chat.id
+    session_id = user_sessions.get(chat_id)
+    task = active_tasks.get(chat_id)
+    activo = bool(task and not task.done())
+    thinking_mid = active_thinking.get(chat_id)
+    if task and not task.done():
+        task.cancel()
+    if session_id:
+        _intentional_aborts[session_id] = time.time()
+        try:
+            async with httpx.AsyncClient(timeout=10.0) as client:
+                await client.post(
+                    f"{OPENCODE_URL}/session/{session_id}/abort",
+                    auth=get_auth(), timeout=5.0,
+                )
+        except Exception:
+            pass
+    if thinking_mid:
+        try:
+            await context.bot.delete_message(chat_id=chat_id, message_id=thinking_mid)
+        except Exception:
+            pass
+    if activo:
+        await update.message.reply_text("Parado. Puedes escribir otro mensaje cuando quieras.")
+    else:
+        await update.message.reply_text("No hay ningun turno en marcha en este chat.")
+
+
 async def _create_new_session(client: httpx.AsyncClient, chat_id: int) -> str:
     now = datetime.now().strftime("%Y%m%d-%H%M")
     r = await client.post(
@@ -2296,6 +2325,7 @@ app.add_handler(CommandHandler("model", cmd_model))
 app.add_handler(CommandHandler("models", cmd_model))
 app.add_handler(CommandHandler("agente", cmd_agente))
 app.add_handler(CommandHandler("agent", cmd_agente))
+app.add_handler(CommandHandler("parar", cmd_parar))
 app.add_handler(MessageHandler((filters.TEXT & ~filters.COMMAND) | filters.Document.ALL | filters.PHOTO, recibir_mensaje))
 app.add_handler(CallbackQueryHandler(_handle_permission_callback, pattern="^perm_"))
 app.add_handler(CallbackQueryHandler(_handle_question_callback, pattern="^q_"))
